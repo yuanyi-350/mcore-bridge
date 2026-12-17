@@ -248,11 +248,11 @@ class QSASparseCoreAttention(torch.nn.Module):
             cu_q = (
                 packed_seq_params.cu_seqlens_q_padded
                 if packed_seq_params.cu_seqlens_q_padded is not None else packed_seq_params.cu_seqlens_q)
-            q_pos = _cp_query_global_positions_thd(cu_q, cp_size, cp_rank, device)
-            # rank-major gathered positions -> permutation back to global packed
-            # order (same construction as mcore DSA's packed kv reorder)
-            gathered_pos = torch.cat([_cp_query_global_positions_thd(cu_q, cp_size, r, device) for r in range(cp_size)])
-            kv_reorder = torch.argsort(gathered_pos)
+            from long_context import once
+            def make_positions():
+                positions = [_cp_query_global_positions_thd(cu_q, cp_size, r, device) for r in range(cp_size)]
+                return positions[cp_rank], torch.argsort(torch.cat(positions))
+            q_pos, kv_reorder = once("qsa_cp_order", make_positions)
         else:
             sq, b = query.shape[0], query.shape[1]
             q_pos = _cp_query_global_positions(sq * cp_size, cp_size, cp_rank, device)

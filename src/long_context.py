@@ -1,5 +1,140 @@
 """262K training helpers for packed TP8/CP2 Qwen Flash-Next SFT."""
 
+from contextvars import ContextVar
+from functools import lru_cache
+from collections import Counter
+
+# The context is installed inside the MCore checkpoint function, including when
+# called on the autograd thread. Its lifetime is one invocation of one layer.
+_active = ContextVar("sft1216_checkpoint", default=None)
+stats = Counter()
+
+
+def once(key, make):
+    active = _active.get()
+    if active is None:
+        return make()
+    cache = active[0].metadata
+    if key not in cache:
+        cache[key] = make()
+    return cache[key]
+
+
+@lru_cache(maxsize=4)
+def copy_stream(device, direction):
+    import torch
+    return torch.cuda.Stream(device=device)
+
+
+class Transfer:
+    """One pinned checkpoint input. PyTorch's pinned allocator recycles the buffers."""
+    def __init__(self, x):
+        import torch
+        self.device = x.device
+        self.host = torch.empty_like(x, device="cpu", pin_memory=True)
+        self.ready = None
+        stream = copy_stream(self.device, "out")
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            self.host.copy_(x.detach(), non_blocking=True)
+            self.written = stream.record_event()
+            x.record_stream(stream)
+        stats["offload"] += 1
+
+    def prefetch(self):
+        import torch
+        if self.ready is not None:
+            return
+        stream = copy_stream(self.device, "in")
+        # Allocate on the consumer stream so H2D and normal compute can reuse
+        # the same pool. Fence the prior use before overwriting this storage.
+        self.gpu = torch.empty_like(self.host, device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        stream.wait_event(self.written)
+        with torch.cuda.stream(stream):
+            self.gpu.copy_(self.host, non_blocking=True)
+            self.gpu.record_stream(stream)
+            self.ready = stream.record_event()
+        stats["prefetch"] += 1
+
+    def restore(self):
+        import torch
+        if self.ready is None:
+            stats["on_demand"] += 1
+            self.prefetch()
+        torch.cuda.current_stream(self.device).wait_event(self.ready)
+        return self.gpu
+
+
+class Microbatch:
+    def __init__(self):
+        self.metadata = {}
+        self.transfers = {}
+        self.selections = {}
+
+    def bind(self, fn, layer):
+        def call(*args, **kwargs):
+            import torch
+            replay = torch.is_grad_enabled()
+            if replay and layer - 1 in self.transfers:
+                self.transfers[layer - 1].prefetch()
+            token = _active.set((self, layer, replay))
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _active.reset(token)
+        return call
+
+    def offload(self, x, layer):
+        import torch
+        # Do not capture x in either hook: this would keep the GPU tensor alive.
+        ptr, shape = x.data_ptr(), x.shape
+        def pack(t):
+            if t.is_cuda and t.shape == shape and t.data_ptr() == ptr:
+                self.transfers[layer] = Transfer(t)
+                return self.transfers[layer]
+            return t.detach()
+        def unpack(item):
+            if isinstance(item, Transfer):
+                self.transfers.pop(layer, None)
+                return item.restore()
+            return item
+        return torch.autograd.graph.saved_tensors_hooks(pack, unpack)
+
+
+def replay_selection():
+    active = _active.get()
+    if active is None or not active[2]:
+        return None
+    batch, layer, _ = active
+    shard, total = batch.selections.pop(layer)
+    stats["reused"] += 1
+    return gather_selection(shard, total)
+
+
+def remember_selection(shard, total):
+    active = _active.get()
+    if active is None:
+        return
+    batch, layer, replay = active
+    if replay or layer in batch.selections:
+        raise RuntimeError("Invalid QSA checkpoint order")
+    batch.selections[layer] = (shard.detach(), total)
+    stats["selected"] += 1
+
+
+def gather_selection(shard, total):
+    import torch.distributed as dist
+    from megatron.core import parallel_state as ps
+    group = ps.get_tensor_model_parallel_group()
+    tp = dist.get_world_size(group)
+    width = shard.size(1)
+    gathered = shard.new_empty((tp * len(shard), width))
+    dist.all_gather_into_tensor(gathered, shard, group=group)
+    return gathered.view(tp, -1, width).transpose(0, 1).reshape(-1, width)[:total // 2]
+
+
+
 def stable_select(scores, visible, k):
     """Exact top-k set for nonnegative FP32 scores, ties favor lower ids."""
     import torch
@@ -66,12 +201,10 @@ def sharded_ends(q, keys, cu, ratio, k, budget):
     tp = dist.get_world_size(group)
     if tp != 8 or ps.get_context_parallel_world_size() != 2 or ratio != 4 or k != 512:
         raise ValueError("Expected TP8 CP2 QSA with R=4 and K=512")
-    shard = local_ends(q, keys, cu.tolist(), k, ps.get_context_parallel_rank(),
+    shard = local_ends(q, keys, once("qsa_boundaries", cu.tolist), k, ps.get_context_parallel_rank(),
                        dist.get_rank(group), tp, budget)
-    gathered = shard.new_empty((tp * len(shard), k + 1))
-    dist.all_gather_into_tensor(gathered, shard, group=group)
-    return gathered.view(tp, -1, k + 1).transpose(0, 1).reshape(-1, k + 1)[:len(q) // 2]
-
+    remember_selection(shard, len(q))
+    return gather_selection(shard, len(q))
 
 
 def packed_selection(ends, total, block_size):

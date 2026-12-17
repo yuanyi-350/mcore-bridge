@@ -207,6 +207,10 @@ class Qwen4ExpLayer(TransformerLayer):
         return self.self_attention.indexer.selection_as_token_indices(hidden_states, rotary_pos_emb)
 
     def _qsa_select_indices_thd(self, hidden_states, rotary_pos_emb, packed_seq_params, position_ids=None):
+        from long_context import replay_selection, once
+        cached = replay_selection()
+        if cached is not None:
+            return cached
         if self.config.sequence_parallel and self.config.tensor_model_parallel_size > 1:
             hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False)
         psp_for_cp = None
@@ -256,7 +260,7 @@ class Qwen4ExpLayer(TransformerLayer):
         if cu is None:
             raise RuntimeError('QSA thd selection needs packed_seq_params.cu_seqlens_q to find document '
                                'boundaries, but it is missing.')
-        cu = Qwen4ExpTextPLELayer._normalize_cu_seqlens(cu, hidden_states.shape[0])
+        cu = once("qsa_cu", lambda: Qwen4ExpTextPLELayer._normalize_cu_seqlens(cu, hidden_states.shape[0]))
         hidden_tok = hidden_states.reshape(hidden_states.shape[0], -1)
         return self.self_attention.indexer.select_token_indices_thd(
             hidden_tok, freqs, cu, force_materialize=self.config.context_parallel_size > 1)

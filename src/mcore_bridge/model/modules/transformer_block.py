@@ -105,6 +105,9 @@ class TransformerBlock(McoreTransformerBlock):
             extract_layer_indices = set()
         intermediate_hidden_states: List[torch.Tensor] = []
 
+        from long_context import Microbatch
+        batch = Microbatch()
+
         def custom(start: int, end: int):
 
             def custom_forward(
@@ -147,7 +150,7 @@ class TransformerBlock(McoreTransformerBlock):
                         )
                 return hidden_states, context
 
-            return custom_forward
+            return batch.bind(custom_forward, start)
 
         # Variables that don't require gradients can be captured via closure.
         _ckpt_attention_mask = attention_mask
@@ -203,7 +206,8 @@ class TransformerBlock(McoreTransformerBlock):
             layer_idx = 0
             while layer_idx < self.num_layers_per_pipeline_rank:
                 chunk_end = min(layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank)
-                with (torch.autograd.graph.save_on_cpu() if layer_idx % 2 == 0 else nullcontext()):
+                offload = layer_offset == 0 and layer_idx % 2 == 0
+                with (batch.offload(hidden_states, layer_idx) if offload else nullcontext()):
                     hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
 
                 # Feature extraction for uniform recompute: collect at end of each chunk

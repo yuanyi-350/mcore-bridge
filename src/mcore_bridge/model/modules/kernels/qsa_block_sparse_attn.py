@@ -399,7 +399,7 @@ def build_tile_index(sel: Tensor, bq: int, bk: int, block_size: int) -> tuple[Te
         sel = torch.nn.functional.pad(sel, (0, pad_b, 0, pad_q))
     tile = sel.view(nqt, bq, nkt, bpt).amax(dim=3).amax(dim=1) > 0  # [nqt, nkt]
     kcnt = tile.sum(dim=1).to(torch.int32)
-    maxc = max(int(kcnt.max().item()), 1)
+    maxc = nkt
     order = torch.argsort((~tile).to(torch.int8), dim=1, stable=True)
     klist = order[:, :maxc].contiguous().to(torch.int32)
     return klist, kcnt
@@ -423,7 +423,7 @@ def build_tile_index_pair(sel: Tensor, bq: int, bk: int, block_size: int):
 
     def compact(mat):
         cnt = mat.sum(dim=1).to(torch.int32)
-        maxc = max(int(cnt.max().item()), 1)
+        maxc = mat.size(1)
         order = torch.argsort((~mat).to(torch.int8), dim=1, stable=True)
         return order[:, :maxc].contiguous().to(torch.int32), cnt
 

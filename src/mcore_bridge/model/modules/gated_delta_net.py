@@ -241,12 +241,10 @@ class GatedDeltaNet(_GatedDeltaNet):
             cu_seqlens = None
             if packed_seq_params is not None:
                 total_seq_len = seq_len
-                cu_seqlens = self._resolve_cu_seqlens(
-                    getattr(packed_seq_params, 'cu_seqlens_q_padded', None),
-                    packed_seq_params.cu_seqlens_q,
-                    total_seq_len,
-                    cp_size=cp_size,
-                )
+                from long_context import once
+                cu_seqlens = once(("gdn", total_seq_len, cp_size), lambda: self._resolve_cu_seqlens(
+                    getattr(packed_seq_params, "cu_seqlens_q_padded", None),
+                    packed_seq_params.cu_seqlens_q, total_seq_len, cp_size=cp_size))
                 if cu_seqlens is None:
                     cu_seqlens = packed_seq_params.cu_seqlens_q
             # Input projection
@@ -273,7 +271,7 @@ class GatedDeltaNet(_GatedDeltaNet):
             if cp_size > 1:
                 from megatron.core.ssm.gated_delta_net import tensor_a2a_cp2hp, tensor_a2a_hp2cp
                 if cu_seqlens is not None:
-                    unpacked_qkvzba = _unpack_sequence(qkvzba, cu_seqlens // self.cp_size, dim=0)
+                    unpacked_qkvzba = _unpack_sequence(qkvzba, once("local_cu", lambda: cu_seqlens.cpu() // self.cp_size), dim=0)
                     outputs = []
                     for qkvzba_i in unpacked_qkvzba:
                         qkvzba_i = tensor_a2a_cp2hp(
@@ -432,7 +430,7 @@ class GatedDeltaNet(_GatedDeltaNet):
             norm_out = norm_out.transpose(0, 1).contiguous()
             if cp_size > 1:
                 if cu_seqlens is not None:
-                    unpacked_norm_out = _unpack_sequence(norm_out, cu_seqlens, dim=0)
+                    unpacked_norm_out = _unpack_sequence(norm_out, once("global_cu", lambda: cu_seqlens.cpu()), dim=0)
                     outputs = []
                     for norm_out_i in unpacked_norm_out:
                         norm_out_i = tensor_a2a_hp2cp(
