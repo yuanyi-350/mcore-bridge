@@ -203,7 +203,8 @@ class TransformerBlock(McoreTransformerBlock):
             layer_idx = 0
             while layer_idx < self.num_layers_per_pipeline_rank:
                 chunk_end = min(layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank)
-                hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
+                with (torch.autograd.graph.save_on_cpu() if layer_idx % 2 == 0 else nullcontext()):
+                    hidden_states, context = checkpoint_handler(custom(layer_idx, chunk_end))
 
                 # Feature extraction for uniform recompute: collect at end of each chunk
                 # Note: Only the last layer of each chunk can have features collected

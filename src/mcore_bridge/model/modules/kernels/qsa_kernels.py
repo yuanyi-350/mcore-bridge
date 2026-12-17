@@ -277,7 +277,9 @@ class QSASparseCoreAttention(torch.nn.Module):
         # out again. The padding rows carry an all-`-1` selection, which the kernel
         # skips, so they cost tile launches but produce nothing.
         if thd:
-            local_idx = indices[q_pos]
+            if len(indices) != len(q_pos):
+                raise ValueError("CP query count mismatch")
+            local_idx = indices
             out_full = qsa_sparse_attention(*self._scatter_q_to_full(query, key_full, value_full, local_idx, q_pos),
                                             scale, self.block_size)
             return out_full.index_select(0, q_pos)

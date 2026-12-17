@@ -559,6 +559,11 @@ class GPTModel(McoreGPTModel):
                         hidden_states, mtp_loss_scale * mtp_loss * (original_num_tokens / safe_num_tokens))
                 else:
                     hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_scale * mtp_loss / safe_num_tokens)
+        if self.training and labels is not None:
+            if self.mtp_process or output_weight is not None or runtime_gather_output:
+                raise RuntimeError("Chunked CE requires untied, partitioned head without MTP")
+            from long_context import chunk_loss
+            return chunk_loss(self, hidden_states, labels)
         sequence_parallel_override = False
         if in_inference_mode and inference_context.materialize_only_last_token_logits:
             if inference_context.is_static_batching():

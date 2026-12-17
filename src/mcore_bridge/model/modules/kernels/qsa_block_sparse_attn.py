@@ -117,11 +117,11 @@ def _qsa_bs_fwd_kernel(
         # group-granular lookup would assign some tokens to the wrong block.
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
         sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
-            mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+            SEL + offs_q[:, None] * stride_st + (blk >> 3),
+            mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB * 8),
             other=0,
         )
-        ok = (sel != 0) & (offs_k[None, :] <= hi[:, None]) & (offs_k[None, :] >= lo[:, None]) & k_in[None, :]
+        ok = ((sel.to(tl.int32) & (1 << (blk & 7))) != 0) & (offs_k[None, :] <= hi[:, None]) & (offs_k[None, :] >= lo[:, None]) & k_in[None, :]
 
         k_tile = tl.load(
             K + offs_k[:, None] * stride_kt + kv_head * stride_kh + offs_d[None, :],
@@ -229,11 +229,11 @@ def _qsa_bs_dq_kernel(
         # group-granular lookup would assign some tokens to the wrong block.
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
         sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
-            mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+            SEL + offs_q[:, None] * stride_st + (blk >> 3),
+            mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB * 8),
             other=0,
         )
-        ok = ((sel != 0)
+        ok = (((sel.to(tl.int32) & (1 << (blk & 7))) != 0)
               & (offs_k[None, :] <= hi[:, None])
               & (offs_k[None, :] >= lo[:, None])
               & k_in[None, :]
@@ -325,11 +325,11 @@ def _qsa_bs_dkdv_kernel(
 
         blk = blk_base[:, None] + (offs_k[None, :] - tok_base[:, None]) // BLK
         sel = tl.load(
-            SEL + offs_q[:, None] * stride_st + blk,
-            mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB),
+            SEL + offs_q[:, None] * stride_st + (blk >> 3),
+            mask=q_mask[:, None] & k_in[None, :] & (blk >= 0) & (blk < NB * 8),
             other=0,
         )
-        ok = ((sel != 0)
+        ok = (((sel.to(tl.int32) & (1 << (blk & 7))) != 0)
               & (offs_k[None, :] <= hi[:, None])
               & (offs_k[None, :] >= lo[:, None])
               & k_in[None, :]
@@ -390,7 +390,7 @@ def build_tile_index(sel: Tensor, bq: int, bk: int, block_size: int) -> tuple[Te
     decides which tiles are worth visiting.
     """
     T, nb = sel.shape
-    bpt = bk // block_size
+    bpt = bk // (8 * block_size)
     nqt = -(-T // bq)
     nkt = -(-nb // bpt)
     pad_b = nkt * bpt - nb
@@ -411,7 +411,7 @@ def build_tile_index_pair(sel: Tensor, bq: int, bk: int, block_size: int):
     The transposed half is what lets dK/dV be keyed on the key tile and so avoid atomics.
     """
     T, nb = sel.shape
-    bpt = bk // block_size
+    bpt = bk // (8 * block_size)
     nqt = -(-T // bq)
     nkt = -(-nb // bpt)
     pad_b = nkt * bpt - nb
@@ -494,7 +494,8 @@ class _QSABlockSparseAttn(torch.autograd.Function):
         T, Hq, D = qc.shape
         do = grad_out.contiguous().to(qc.dtype)
         # delta once, in torch: both backward kernels need it and neither should redo it
-        delta = (do.float() * o.float()).sum(-1).transpose(0, 1).contiguous()
+        delta = torch.cat([(g.float() * y).sum(-1) for g, y in
+                           zip(do.split(4096), o.split(4096))]).T.contiguous()
         dq = torch.empty(T, Hq, D, device=qc.device, dtype=torch.float32)
         dk = torch.zeros(kc.shape, device=kc.device, dtype=torch.float32)
         dv = torch.zeros(vc.shape, device=vc.device, dtype=torch.float32)
@@ -603,10 +604,7 @@ def qsa_sparse_attention_from_indices(q: Tensor,
                                       block_size: int = 4) -> Tensor:
     """Drop-in for the gather kernel: derives the bitmap and range from ``indices``."""
     T = q.shape[0]
-    sel = selection_to_block_bitmap(indices, T, block_size)
-    valid = indices >= 0
-    big = torch.iinfo(torch.int32).max
-    lo = torch.where(valid, indices, torch.full_like(indices, big)).min(dim=1).values.to(torch.int32)
-    hi = torch.where(valid, indices, torch.full_like(indices, -1)).max(dim=1).values.to(torch.int32)
+    from long_context import packed_selection
+    sel, lo, hi = packed_selection(indices, T, block_size)
     zeros = torch.zeros(T, dtype=torch.int32, device=q.device)
     return qsa_block_sparse_attention_triton(q, k, v, sel, lo, hi, zeros, zeros, scale, block_size)

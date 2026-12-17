@@ -7,7 +7,7 @@ from torch import nn
 # Byte budget for the transient score tile in packed and unpacked selection: the (token, block)
 # scoring is chunked over queries to avoid OOM from the full [T, n_heads, NB] fp32 tensor.
 # Tests monkeypatch this to compare one chunk (un-chunked reference) vs many chunks.
-_QSA_INDEX_SCORE_CHUNK_BYTES = 1024 * 1024 * 1024
+_QSA_INDEX_SCORE_CHUNK_BYTES = 128 * 1024 * 1024
 
 
 class Qwen4ExpTextRMSNorm(nn.Module):
@@ -411,22 +411,5 @@ class QSAIndexer(nn.Module):
         first_pack = cu_seqlens[block_doc].long() + block_in_doc_idx * R  # [NB]
         block_keys = apply_rope(pooled, cos[first_pack], sin[first_pack])  # [NB, d]
 
-        # ---- score only in-document blocks, chunked over queries ----
-        q_nblocks = (pos_in_doc + 1) // R  # [T]
-        top_blocks, keep = _score_packed_blocks(q, block_keys, cu_seqlens, R, self.block_topk)
-        k = top_blocks.shape[1]
-
-        # ---- top-k blocks -> token indices ----
-        arange_r = torch.arange(R, device=device)
-        base = cu_seqlens[block_doc[top_blocks]].long() + block_in_doc_idx[top_blocks] * R  # [T, k]
-        top_idx = (base.unsqueeze(-1) + arange_r).flatten(-2)  # [T, k*R]
-        top_keep = keep.unsqueeze(-1).expand(-1, -1, R).reshape(T, k * R)
-        top_idx = torch.where(top_keep, top_idx, top_idx.new_full((), -1))
-
-        # ---- tail: the query's own partial block, causally truncated ----
-        tail_base = cu_seqlens[token_doc].long() + q_nblocks * R  # [T]
-        tail_idx = tail_base.unsqueeze(-1) + arange_r[None, :]  # [T, R]
-        token_pos = torch.arange(T, device=device)
-        tail_idx = torch.where(tail_idx <= token_pos[:, None], tail_idx, tail_idx.new_full((), -1))
-
-        return torch.cat([top_idx, tail_idx], dim=-1).to(torch.int64)
+        from long_context import sharded_ends
+        return sharded_ends(q, block_keys, cu_seqlens, R, self.block_topk, _QSA_INDEX_SCORE_CHUNK_BYTES)
